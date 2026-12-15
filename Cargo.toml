@@ -1,0 +1,11 @@
+[package]
+name = "unscroll"
+description = "Block social media websites via the hosts file"
+license = "MIT"
+version = "0.1.0"
+edition = "2021"
+readme = "README.md"
+repository = "https://github.com/jaredforth/unscroll"
+keywords = ["social-media", "blocker", "hosts", "focus", "cli"]
+categories = ["command-line-utilities"]
+exclude = ["target"]

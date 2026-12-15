@@ -1,9 +1,17 @@
-use std::{env, fs, io::Write, process::{exit, Command}};
+use std::{env, error::Error, fs, io, io::Write, process::{exit, Command}};
 
 #[cfg(windows)]
 const HOSTS: &str = r"C:\Windows\System32\drivers\etc\hosts";
 #[cfg(not(windows))]
 const HOSTS: &str = "/etc/hosts";
+#[cfg(target_os = "macos")]
+const FLUSH: (&str, &[&str]) = ("dscacheutil", &["-flushcache"]);
+#[cfg(windows)]
+const FLUSH: (&str, &[&str]) = ("ipconfig", &["/flushdns"]);
+// systemd-resolved; other distros: restart nscd/dnsmasq
+#[cfg(not(any(target_os = "macos", windows)))]
+const FLUSH: (&str, &[&str]) = ("resolvectl", &["flush-caches"]);
+
 const BEGIN: &str = "# BEGIN unscroll";
 const END: &str = "# END unscroll";
 // Hosts-format or one-domain-per-line lists, merged and de-duplicated.
@@ -11,6 +19,9 @@ const END: &str = "# END unscroll";
 const LISTS: &[&str] = &[
     "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/social-only/hosts",
 ];
+const USAGE: &str = "usage: unscroll <apply|remove|status>  (apply/remove need sudo / an administrator shell)";
+
+type R<T> = Result<T, Box<dyn Error>>;
 
 /// Remove our managed block (if any) from a hosts file.
 fn strip(hosts: &str) -> String {
@@ -29,7 +40,7 @@ fn strip(hosts: &str) -> String {
 /// Turn upstream lists (hosts format or bare domains) into sorted, unique `0.0.0.0 domain` lines.
 fn entries(lists: &[String]) -> String {
     lists.iter().flat_map(|l| l.lines())
-        .filter_map(|l| l.split('#').next()?.split_whitespace().last())
+        .filter_map(|l| l.split_once('#').map_or(l, |x| x.0).split_whitespace().last())
         .filter(|d| d.contains('.') && !d.contains('*') && d.parse::<std::net::Ipv4Addr>().is_err())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter().map(|d| format!("0.0.0.0 {d}\n")).collect()
@@ -37,56 +48,68 @@ fn entries(lists: &[String]) -> String {
 
 /// Best-effort DNS cache flush for the current OS.
 fn flush_dns() {
-    let (cmd, args): (&str, &[&str]) = match env::consts::OS {
-        "macos" => ("dscacheutil", &["-flushcache"]),
-        "windows" => ("ipconfig", &["/flushdns"]),
-        _ => ("resolvectl", &["flush-caches"]), // systemd-resolved; other distros: restart nscd/dnsmasq
-    };
-    let _ = Command::new(cmd).args(args).output();
+    let _ = Command::new(FLUSH.0).args(FLUSH.1).output();
 }
 
-fn die(m: &str) -> ! { eprintln!("error: {m}"); exit(1) }
+/// Download one list with curl; `None` (plus a warning) on failure.
+fn fetch(url: &str) -> Option<String> {
+    match Command::new("curl").args(["-fsSL", "-m", "120", url]).output() {
+        Ok(o) if o.status.success() => Some(String::from_utf8_lossy(&o.stdout).into_owned()),
+        _ => { eprintln!("warning: could not fetch {url}"); None }
+    }
+}
 
-fn write(s: &str) {
-    let e = |e: std::io::Error| die(&format!("{HOSTS}: {e} (run as root/administrator)"));
-    // only `remove` rewrites the file; keep a one-time backup of the original, never overwritten
-    let bak = format!("{HOSTS}.unscroll.bak");
-    if !std::path::Path::new(&bak).exists() { fs::copy(HOSTS, &bak).map_err(e).ok(); }
-    // write a temp file and rename over it, so a failure never leaves a half-written hosts file
-    let tmp = format!("{HOSTS}.unscroll.tmp");
-    fs::write(&tmp, s).unwrap_or_else(|x| e(x));
-    fs::set_permissions(&tmp, fs::metadata(HOSTS).unwrap().permissions()).unwrap_or_else(|x| e(x));
-    fs::rename(&tmp, HOSTS).unwrap_or_else(|x| e(x));
-    flush_dns();
+/// Add path and a root hint to an I/O error.
+fn ctx(path: &str) -> impl Fn(io::Error) -> String + '_ {
+    move |e| format!("{path}: {e} (run as root/administrator)")
+}
+
+/// Rewrite the hosts file atomically, keeping a one-time backup of the original.
+fn write(path: &str, s: &str) -> io::Result<()> {
+    let bak = format!("{path}.unscroll.bak");
+    if !std::path::Path::new(&bak).exists() { fs::copy(path, &bak)?; }
+    let tmp = format!("{path}.unscroll.tmp");
+    fs::write(&tmp, s)
+        .and_then(|_| fs::metadata(path))
+        .and_then(|m| fs::set_permissions(&tmp, m.permissions()))
+        .and_then(|_| fs::rename(&tmp, path))
+}
+
+fn run(cmd: Option<&str>, path: &str, urls: &[String]) -> R<String> {
+    let cur = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    match cmd {
+        Some("apply") => {
+            let lists: Vec<String> = urls.iter().filter_map(|u| fetch(u)).collect();
+            let e = entries(&lists);
+            if e.is_empty() { return Err("downloaded list was empty".into()); }
+            if cur.lines().any(|l| l == BEGIN) { return Err("already applied; run `unscroll remove` first to refresh".into()); }
+            // append only: existing content is never rewritten
+            let nl = if cur.is_empty() || cur.ends_with('\n') { "" } else { "\n" };
+            fs::OpenOptions::new().append(true).open(path)
+                .and_then(|mut f| f.write_all(format!("{nl}{BEGIN}\n{e}{END}\n").as_bytes()))
+                .map_err(ctx(path))?;
+            flush_dns();
+            Ok(format!("blocked {} domains", e.lines().count()))
+        }
+        Some("remove") => { write(path, &strip(&cur)).map_err(ctx(path))?; flush_dns(); Ok("removed".into()) }
+        Some("status") => {
+            let n = cur.lines().skip_while(|l| *l != BEGIN).skip(1).take_while(|l| *l != END).count();
+            Ok(format!("{n} domains blocked"))
+        }
+        _ => Err(USAGE.into()),
+    }
 }
 
 fn main() {
-    let cur = fs::read_to_string(HOSTS).unwrap_or_else(|e| die(&format!("{HOSTS}: {e}")));
-    match env::args().nth(1).as_deref() {
-        Some("apply") => {
-            let lists: Vec<String> = LISTS.iter().filter_map(|u| {
-                match Command::new("curl").args(["-fsSL", "-m", "120", u]).output() {
-                    Ok(o) if o.status.success() => Some(String::from_utf8_lossy(&o.stdout).into_owned()),
-                    _ => { eprintln!("warning: could not fetch {u}"); None }
-                }
-            }).collect();
-            let e = entries(&lists);
-            if e.is_empty() { die("downloaded list was empty"); }
-            if cur.lines().any(|l| l == BEGIN) { die("already applied; run `unscroll remove` first to refresh"); }
-            // append only: existing content is never rewritten
-            let mut f = fs::OpenOptions::new().append(true).open(HOSTS)
-                .unwrap_or_else(|x| die(&format!("{HOSTS}: {x} (run as root/administrator)")));
-            let nl = if cur.ends_with('\n') || cur.is_empty() { "" } else { "\n" };
-            f.write_all(format!("{nl}{BEGIN}\n{e}{END}\n").as_bytes()).unwrap_or_else(|x| die(&x.to_string()));
-            flush_dns();
-            println!("blocked {} domains", e.lines().count());
-        }
-        Some("remove") => { write(&strip(&cur)); println!("removed"); }
-        Some("status") => {
-            let n = cur.lines().skip_while(|l| *l != BEGIN).skip(1).take_while(|l| *l != END).count();
-            println!("{n} domains blocked");
-        }
-        _ => die("usage: unscroll <apply|remove|status>  (apply/remove need sudo / an administrator shell)"),
+    // UNSCROLL_HOSTS / UNSCROLL_LISTS (space-separated URLs, file:// ok) exist for tests.
+    let path = env::var("UNSCROLL_HOSTS").unwrap_or_else(|_| HOSTS.into());
+    let urls: Vec<String> = match env::var("UNSCROLL_LISTS") {
+        Ok(v) => v.split_whitespace().map(String::from).collect(),
+        Err(_) => LISTS.iter().map(|s| s.to_string()).collect(),
+    };
+    match run(env::args().nth(1).as_deref(), &path, &urls) {
+        Ok(m) => println!("{m}"),
+        Err(e) => { eprintln!("error: {e}"); exit(1) }
     }
 }
 

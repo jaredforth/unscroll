@@ -1,3 +1,7 @@
+<p align="center"><img src="assets/logo.svg" width="96" alt="unscroll"></p>
+
+<p align="center"><a href="https://github.com/jaredforth/unscroll/actions/workflows/ci.yml"><img src="https://github.com/jaredforth/unscroll/actions/workflows/ci.yml/badge.svg" alt="CI: tests, 100% coverage required"></a> <img src="https://img.shields.io/badge/coverage-100%25-brightgreen" alt="coverage 100%"></p>
+
 # unscroll
 
 A tiny Rust CLI that blocks social media websites on your machine. No dependencies, no daemon, no account.
@@ -25,6 +29,14 @@ Works on macOS, Linux and Windows. Needs `curl` and root / an administrator shel
 - Anyone with sudo can run `remove`.
 - Browsers using DNS-over-HTTPS bypass `/etc/hosts`; turn that off or use a DNS filter as well.
 - Domain-level only. Doesn't cover YouTube; add a list in `LISTS`.
+
+## Development
+
+```sh
+cargo llvm-cov --fail-under-lines 100 --fail-under-functions 100 --fail-under-regions 100
+```
+
+CI enforces 100% line, function and region coverage. Tests run the real binary against a temp hosts file (`UNSCROLL_HOSTS`) and `file://` lists (`UNSCROLL_LISTS`).
 
 ## License
 

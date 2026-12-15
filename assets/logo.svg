@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="unscroll logo">
+  <rect width="128" height="128" rx="30" fill="#1c1c1c"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="34" y="24" width="60" height="22" rx="7" stroke="#e6e6e6" stroke-width="6"/>
+    <rect x="34" y="53" width="60" height="22" rx="7" fill="#8c8c8c" stroke="none"/>
+    <rect x="34" y="82" width="60" height="22" rx="7" stroke="#e6e6e6" stroke-width="6"/>
+    <path d="M30 100 98 28" stroke="#1c1c1c" stroke-width="16"/>
+    <path d="M30 100 98 28" stroke="#e6e6e6" stroke-width="6"/>
+  </g>
+</svg>
